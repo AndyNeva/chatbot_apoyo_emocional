@@ -1,5 +1,5 @@
-# Archivos de entorno
-
+# Archivos de entorno (NO SUBIR - contienen API keys)
+.env
 
 # Python
 __pycache__/
