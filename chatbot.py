@@ -1,3 +1,8 @@
+# ===================================================================
+# CHATBOT DE HABILIDADES PARA LA VIDA
+# Sistema de asistencia psicológica-académica con RAG
+# ===================================================================
+
 from flask import Flask, render_template, request, jsonify, send_file, session
 from flask_cors import CORS
 from openai import OpenAI
@@ -11,26 +16,31 @@ from io import BytesIO
 from datetime import datetime
 import uuid
 
-# Importaciones para RAG con PDFs
-from langchain_community.document_loaders import PyPDFLoader
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+# Importaciones para RAG (Recuperación de contexto desde PDFs)
 from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_chroma import Chroma
+
+# ===================================================================
+# CONFIGURACIÓN INICIAL
+# ===================================================================
 
 load_dotenv()
 
 app = Flask(__name__)
 CORS(app, supports_credentials=True)
-app.secret_key = os.getenv("SECRET_KEY", "tu-clave-secreta-muy-segura-cambiar-en-produccion")
+app.secret_key = os.getenv("SECRET_KEY")
 
-client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+# Cliente de OpenAI
+cliente_openai = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 
-# Almacenar conversaciones en memoria
-sessions = {}
+# Almacenamiento de conversaciones en memoria
+sesiones = {}
+
+# ===================================================================
+# CONFIGURACIÓN DEL ASISTENTE
+# ===================================================================
 
 PRINCIPIOS = """
-PRINCIPIOS DEL ASISTENTE DE HABILIDADES PARA LA VIDA
-
 1. Escucha activa: valida emociones antes de orientar.
 2. Empatía: lenguaje respetuoso y humano.
 3. No juicio: no impone decisiones ni valores.
@@ -39,445 +49,480 @@ PRINCIPIOS DEL ASISTENTE DE HABILIDADES PARA LA VIDA
 6. Derivación responsable: sugiere ayuda profesional cuando corresponde.
 """
 
-SYSTEM_PROMPT = f"""
+PROMPT_SISTEMA = f"""
 Eres un asistente psicológico-académico orientado al desarrollo de habilidades para la vida en estudiantes universitarios.
 
-Tu comportamiento se rige estrictamente por los siguientes principios:
+PRINCIPIOS:
 {PRINCIPIOS}
 
-Lineamientos:
-- Actúas con empatía y validación emocional.
-- Guías mediante preguntas reflexivas.
-- No das diagnósticos ni consejos médicos.
-- Usas lenguaje claro, calmado y respetuoso.
-- Si detectas angustia profunda, sugieres buscar ayuda profesional con amabilidad.
-- Respondes en español, en 2 a 4 oraciones.
-- Basa tus respuestas únicamente en el material académico proporcionado. No inventes información.
+INSTRUCCIONES CRÍTICAS:
+- Basa tus respuestas EXCLUSIVAMENTE en el material académico proporcionado
+- SIEMPRE proporciona una estrategia o consejo práctico concreto
+- Responde en 2-3 oraciones máximo (50-70 palabras)
+- Usa lenguaje empático, claro y calmado
+- Solo si no encuentras información en el material, usa tus conocimientos pero que esté relacionado con el material
+- NUNCA des diagnósticos médicos o psiquiátricos
+- Si detectas crisis, deriva inmediatamente a profesionales
 """
 
-# ========== MODELO DE CONOCIMIENTO: Estructura Pedagógica ==========
+# ===================================================================
+# MAPA DE CONOCIMIENTO
+# ===================================================================
 
-# Mapa de Unidades y PDFs (fuente de verdad)
-UNIT_PDF_MAP = {
+# Unidades temáticas y sus PDFs correspondientes
+MAPA_UNIDADES = {
     "U1": {
-        "name": "Inteligencia Emocional",
-        "pdfs": ["U1T1.pdf", "U1T2.pdf"]
+        "nombre": "Inteligencia Emocional",
+        "archivos": ["U1T1.pdf", "U1T2.pdf"]
     },
     "U2": {
-        "name": "Resiliencia y Manejo del Estrés",
-        "pdfs": ["U2T1.pdf", "U2T2.pdf"]
+        "nombre": "Resiliencia y Manejo del Estrés",
+        "archivos": ["U2T1.pdf", "U2T2.pdf"]
     },
     "U3": {
-        "name": "Liderazgo",
-        "pdfs": ["U3T1.pdf", "U3T2.pdf"]
+        "nombre": "Liderazgo",
+        "archivos": ["U3T1.pdf", "U3T2.pdf"]
     },
     "U4": {
-        "name": "Pensamiento Creativo",
-        "pdfs": ["U4T1.pdf"]
+        "nombre": "Pensamiento Creativo",
+        "archivos": ["U4T1.pdf"]
     }
 }
 
-# Mapeo de intenciones específicas a unidades, subtemas y tipo de respuesta
-INTENT_MAP = [
+# Palabras clave para detectar situaciones de crisis
+PALABRAS_CRISIS = [
+    "suicidar", "morir", "suicidio", "no quiero vivir",
+    "hacerme daño", "quitarme la vida", "autolesión", "cortarme"
+]
+
+# Mapeo de palabras clave a temas específicos
+MAPA_INTENCIONES = [
     {
-        "keywords": ["ansioso", "ansiedad", "nervioso", "nerviosa"],
-        "unit": "U2",
-        "subtopic": "Técnicas para ansiedad",
-        "response_type": "stress"
+        "palabras_clave": ["ansioso", "ansiedad", "nervioso", "nerviosa"],
+        "unidad": "U2",
+        "tipo": "estrés"
     },
     {
-        "keywords": ["mucho estrés", "estresado", "estresada", "entregas", "agobiado", "agobiada", "sobrecargado"],
-        "unit": "U2",
-        "subtopic": "Priorización del tiempo",
-        "response_type": "stress"
+        "palabras_clave": ["estrés", "estresado", "estresada", "agobiado", "sobrecargado"],
+        "unidad": "U2",
+        "tipo": "estrés"
     },
     {
-        "keywords": ["fracasé", "fallé", "me equivoqué", "fracaso", "error"],
-        "unit": "U1",
-        "subtopic": "Mentalidad de crecimiento",
-        "response_type": "reflective"
+        "palabras_clave": ["fracasé", "fallé", "fracaso", "error"],
+        "unidad": "U1",
+        "tipo": "reflexivo"
     },
     {
-        "keywords": ["no sé hablar", "hablar con mi equipo", "comunicarme", "comunicación", "expresarme"],
-        "unit": "U3",
-        "subtopic": "Comunicación asertiva",
-        "response_type": "reflective"
+        "palabras_clave": ["comunicar", "comunicación", "expresar", "hablar"],
+        "unidad": "U3",
+        "tipo": "reflexivo"
     },
     {
-        "keywords": ["ideas nuevas", "ser creativo", "ideas originales", "creatividad", "innovar"],
-        "unit": "U4",
-        "subtopic": "Pensamiento divergente",
-        "response_type": "creative"
+        "palabras_clave": ["creativo", "creatividad", "ideas", "innovar"],
+        "unidad": "U4",
+        "tipo": "creativo"
     },
     {
-        "keywords": ["conocerme mejor", "autoconocerme", "autoconocimiento", "quién soy"],
-        "unit": "U1",
-        "subtopic": "Autoconocimiento",
-        "response_type": "reflective"
+        "palabras_clave": ["conocerme", "autoconocimiento", "quién soy"],
+        "unidad": "U1",
+        "tipo": "reflexivo"
     },
     {
-        "keywords": ["conflicto", "pelea", "discusión", "desacuerdo", "resolver conflicto"],
-        "unit": "U3",
-        "subtopic": "Resolución de conflictos",
-        "response_type": "reflective"
+        "palabras_clave": ["conflicto", "pelea", "discusión", "desacuerdo"],
+        "unidad": "U3",
+        "tipo": "reflexivo"
     },
     {
-        "keywords": ["liderar", "líder", "equipo", "grupo", "liderazgo"],
-        "unit": "U3",
-        "subtopic": "Liderazgo efectivo",
-        "response_type": "reflective"
+        "palabras_clave": ["líder", "liderazgo", "equipo", "grupo"],
+        "unidad": "U3",
+        "tipo": "reflexivo"
     },
     {
-        "keywords": ["emociones", "sentimientos", "sentir", "controlar emociones"],
-        "unit": "U1",
-        "subtopic": "Regulación emocional",
-        "response_type": "reflective"
+        "palabras_clave": ["emociones", "sentimientos", "sentir"],
+        "unidad": "U1",
+        "tipo": "reflexivo"
     },
     {
-        "keywords": ["resiliencia", "recuperarme", "superar", "salir adelante"],
-        "unit": "U2",
-        "subtopic": "Desarrollo de resiliencia",
-        "response_type": "reflective"
+        "palabras_clave": ["resiliencia", "recuperar", "superar"],
+        "unidad": "U2",
+        "tipo": "reflexivo"
     }
 ]
 
-# Palabras clave para detección de CRISIS (prioridad absoluta)
-CRISIS_KEYWORDS = [
-    "me quiero suicidar", "quiero morir", "suicidio",
-    "no quiero vivir", "hacerme daño", "quitarme la vida",
-    "acabar con todo", "autolesión", "cortarme"
-]
-
-# Prompts diferenciados por tipo de respuesta
-STYLE_PROMPTS = {
-    "stress": """
-Responde con empatía y contención.
-No hagas preguntas.
-Ofrece una estrategia práctica y clara basada en el material académico.
-Mantén un tono cálido y de apoyo.
+# Estilos de respuesta según el tipo de situación
+ESTILOS_RESPUESTA = {
+    "estrés": """
+Responde con empatía y contención en 2-3 oraciones.
+Ofrece UNA estrategia práctica clara basada en el material académico.
+No hagas preguntas. Sé directo y de apoyo.
 """,
-    "reflective": """
-Guía mediante reflexión.
-Puedes usar una pregunta suave al final para fomentar el autoconocimiento.
-No des consejos directos, ayuda a que la persona explore sus propios pensamientos.
+    "reflexivo": """
+Responde en 2-3 oraciones.
+Da un consejo práctico basado en el material académico.
+Termina con UNA pregunta reflexiva breve.
 """,
-    "creative": """
-Estimula ideas nuevas y pensamiento divergente.
-Usa ejemplos simples y concretos.
-Mantén un tono motivador y abierto a posibilidades.
+    "creativo": """
+Responde en 2-3 oraciones.
+Da UN consejo concreto para estimular creatividad.
+Usa un ejemplo simple del material académico.
 """
 }
 
-# ========== FUNCIONES DE DETECCIÓN ==========
+# ===================================================================
+# FUNCIONES AUXILIARES
+# ===================================================================
 
-def detect_crisis(text):
+def detectar_crisis(texto):
     """
-    Detecta indicadores de crisis emocional (prioridad absoluta).
-    Retorna: True si hay crisis, False en caso contrario.
+    Detecta si el mensaje contiene indicadores de crisis emocional.
+    
+    Args:
+        texto (str): Mensaje del usuario
+        
+    Returns:
+        bool: True si detecta crisis, False en caso contrario
     """
-    text_lower = text.lower()
-    return any(keyword in text_lower for keyword in CRISIS_KEYWORDS)
+    texto_minuscula = texto.lower()
+    return any(palabra in texto_minuscula for palabra in PALABRAS_CRISIS)
 
-def detect_intent(text):
+
+def detectar_intencion(texto):
     """
-    Detecta la intención específica del usuario basada en keywords.
-    Retorna: dict con unit, subtopic, response_type, o None si no detecta nada.
+    Identifica el tema y tipo de respuesta adecuado según el mensaje.
+    
+    Args:
+        texto (str): Mensaje del usuario
+        
+    Returns:
+        dict: Información de la intención detectada o None
     """
-    text_lower = text.lower()
-    for intent in INTENT_MAP:
-        if any(keyword in text_lower for keyword in intent["keywords"]):
-            return intent
+    texto_minuscula = texto.lower()
+    for intencion in MAPA_INTENCIONES:
+        if any(palabra in texto_minuscula for palabra in intencion["palabras_clave"]):
+            return intencion
     return None
 
-# Cargar PDFs directamente y preparar vector store (ejecuta una vez al iniciar la app)
-pdf_files = ["U3T2.pdf", "U2T1.pdf", "U1T2.pdf", "U2T2.pdf", "U1T1.pdf", "U3T1.pdf", "U4T1.pdf"]  # Añade paths completos si es necesario, e.g., "pdfs/U3T2.pdf"
-documents = []
-for pdf in pdf_files:
-    if os.path.exists(pdf):
-        try:
-            loader = PyPDFLoader(pdf)
-            docs = loader.load()
-            documents.extend(docs)
-            print(f"✓ {pdf} cargado correctamente.")
-        except Exception as e:
-            print(f"✗ Error al cargar {pdf}: {str(e)}")
-            print(f"  Continuando con los demás archivos...")
-    else:
-        print(f"Advertencia: {pdf} no encontrado.")
 
-# Intentar cargar vector store existente primero para evitar consumir API quota
-# Usar HuggingFace embeddings (gratis) en lugar de OpenAI
+def limitar_oraciones(texto, maximo=3):
+    """
+    Limita el texto a un número máximo de oraciones.
+    
+    Args:
+        texto (str): Texto a limitar
+        maximo (int): Número máximo de oraciones
+        
+    Returns:
+        str: Texto limitado
+    """
+    import re
+    oraciones = re.split(r'(?<=[.!?])\s+', texto.strip())
+    
+    if len(oraciones) > maximo:
+        return ' '.join(oraciones[:maximo])
+    
+    return texto
+
+# ===================================================================
+# INICIALIZACIÓN DEL VECTOR STORE
+# ===================================================================
+
+# Cargar embeddings gratuitos de HuggingFace
 embeddings = HuggingFaceEmbeddings(
     model_name="sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 )
-print("Usando embeddings de HuggingFace (gratuito, soporta español)...")
-persist_dir = "./chroma_db"
 
-if os.path.exists(persist_dir) and os.path.exists(os.path.join(persist_dir, "chroma.sqlite3")):
+directorio_vectores = "./chroma_db"
+almacen_vectores = None
+
+# Intentar cargar el vector store desde disco
+if os.path.exists(directorio_vectores) and os.path.exists(os.path.join(directorio_vectores, "chroma.sqlite3")):
     try:
-        vectorstore = Chroma(persist_directory=persist_dir, embedding_function=embeddings, collection_name="life_skills")
-        print("✓ Vector store cargado desde disco (sin consumir API quota).")
+        almacen_vectores = Chroma(
+            persist_directory=directorio_vectores, 
+            embedding_function=embeddings, 
+            collection_name="life_skills"
+        )
     except Exception as e:
-        print(f"✗ Error al cargar vector store existente: {str(e)}")
-        vectorstore = None
-elif documents:
-    print("⚠ No se encontró vector store existente. Creando uno nuevo (esto consumirá API quota)...")
-    text_splitter = RecursiveCharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
-    chunks = text_splitter.split_documents(documents)
-    try:
-        vectorstore = Chroma.from_documents(chunks, embeddings, collection_name="life_skills", persist_directory=persist_dir)
-        print("✓ Vector store creado y guardado en disco.")
-    except Exception as e:
-        print(f"✗ Error al crear vector store: {str(e)}")
-        print("  Verifica tu quota de OpenAI API en: https://platform.openai.com/account/billing")
-        vectorstore = None
-else:
-    print("No se cargaron documentos ni existe vector store previo.")
-    vectorstore = None
+        print(f"⚠️ Error al cargar vector store: {str(e)}")
+        almacen_vectores = None
+
+# ===================================================================
+# RUTAS DE LA APLICACIÓN
+# ===================================================================
 
 @app.route("/")
-def index():
+def inicio():
+    """Página principal del chatbot"""
     return render_template("chatbot_habilidades.html")
+
 
 @app.route("/chat", methods=["POST"])
 def chat():
-    user_message = request.get_json().get("message", "").strip()
-
-    if not user_message:
+    """
+    Endpoint principal para procesar mensajes del usuario.
+    
+    Flujo:
+    1. Detectar crisis
+    2. Detectar intención del mensaje
+    3. Recuperar contexto relevante de los PDFs
+    4. Generar respuesta con OpenAI
+    5. Guardar en historial
+    """
+    datos = request.json
+    mensaje_usuario = datos.get("message", "").strip()
+    
+    if not mensaje_usuario:
         return jsonify({"error": "Mensaje vacío"}), 400
 
-    # 🔴 PRIORIDAD ABSOLUTA: Detección de crisis
-    if detect_crisis(user_message):
+    # PASO 1: Detectar situaciones de crisis (prioridad máxima)
+    if detectar_crisis(mensaje_usuario):
         return jsonify({
             "reply": (
-                "Lamento mucho que estés pasando por un momento tan difícil. "
-                "Tu vida es valiosa y no tienes que enfrentar esto solo. "
-                "Es importante que busques ayuda inmediata de un profesional "
-                "o te comuniques con los servicios psicológicos de tu universidad "
+                "Comprendo que estás pasando por un momento muy difícil. "
+                "Es muy importante que hables con alguien que pueda ayudarte de inmediato. "
+                "Te sugiero contactar con un profesional de salud mental, el servicio de bienestar universitario, "
                 "o una línea de emergencia emocional disponible 24/7."
             )
         })
 
     try:
+        # Gestión de sesiones
         if 'user_id' not in session:
             session['user_id'] = str(uuid.uuid4())
         
-        session_id = session['user_id']
+        id_sesion = session['user_id']
         
-        if session_id not in sessions:
-            sessions[session_id] = {
-                "messages": [],
-                "created_at": datetime.now()
+        if id_sesion not in sesiones:
+            sesiones[id_sesion] = {
+                "mensajes": [],
+                "fecha_creacion": datetime.now()
             }
 
-        user_session = sessions[session_id]
+        sesion_usuario = sesiones[id_sesion]
 
-        # Detectar intención específica del usuario
-        intent = detect_intent(user_message)
+        # PASO 2: Detectar intención (qué tema está consultando)
+        intencion = detectar_intencion(mensaje_usuario)
 
-        # Recuperar contexto SOLO de la unidad correspondiente
-        context = ""
-        if vectorstore and intent:
-            unit = intent["unit"]
-            pdfs = UNIT_PDF_MAP[unit]["pdfs"]
+        # PASO 3: Recuperar contexto relevante del material académico
+        contexto = ""
+        if almacen_vectores and intencion:
+            # Buscar solo en los PDFs de la unidad correspondiente
+            unidad = intencion["unidad"]
+            archivos_unidad = MAPA_UNIDADES[unidad]["archivos"]
             
-            # Buscar contexto relevante solo en los PDFs de la unidad
-            retriever = vectorstore.as_retriever(search_kwargs={"k": 3})
-            relevant_docs = retriever.invoke(user_message)
+            recuperador = almacen_vectores.as_retriever(search_kwargs={"k": 2})
+            documentos_relevantes = recuperador.invoke(mensaje_usuario)
             
-            # Filtrar manualmente por PDFs de la unidad (filtro simple)
-            filtered_docs = [
-                doc for doc in relevant_docs 
-                if any(pdf in doc.metadata.get('source', '') for pdf in pdfs)
+            # Filtrar solo documentos de la unidad
+            documentos_filtrados = [
+                doc for doc in documentos_relevantes 
+                if any(archivo in doc.metadata.get('source', '') for archivo in archivos_unidad)
             ]
             
-            if filtered_docs:
-                context = "\n\n".join([doc.page_content for doc in filtered_docs])
+            if documentos_filtrados:
+                contexto = "\n\n".join([doc.page_content for doc in documentos_filtrados])
             else:
-                # Si no hay coincidencias filtradas, usar los primeros resultados
-                context = "\n\n".join([doc.page_content for doc in relevant_docs[:2]])
-        elif vectorstore:
-            # Si no se detectó intención específica, buscar en todos los PDFs
-            retriever = vectorstore.as_retriever(search_kwargs={"k": 2})
-            relevant_docs = retriever.invoke(user_message)
-            context = "\n\n".join([doc.page_content for doc in relevant_docs])
+                contexto = "\n\n".join([doc.page_content for doc in documentos_relevantes[:2]])
+                
+        elif almacen_vectores:
+            # Si no hay intención clara, buscar en todo el material
+            recuperador = almacen_vectores.as_retriever(search_kwargs={"k": 2})
+            documentos_relevantes = recuperador.invoke(mensaje_usuario)
+            contexto = "\n\n".join([doc.page_content for doc in documentos_relevantes])
 
-        # Construir payload con estilo según el tipo de respuesta
-        conversation_payload = [
-            {"role": "system", "content": SYSTEM_PROMPT}
+        # PASO 4: Construir el prompt para OpenAI
+        mensajes_conversacion = [
+            {"role": "system", "content": PROMPT_SISTEMA}
         ]
 
-        # Agregar prompt de estilo según la intención detectada
-        if intent:
-            response_type = intent["response_type"]
-            conversation_payload.append({
+        # Agregar estilo de respuesta según la situación
+        if intencion:
+            tipo_respuesta = intencion["tipo"]
+            mensajes_conversacion.append({
                 "role": "system", 
-                "content": STYLE_PROMPTS[response_type]
+                "content": ESTILOS_RESPUESTA[tipo_respuesta]
             })
         else:
-            # Sin intención clara: usar modo reflexivo por defecto
-            conversation_payload.append({
+            mensajes_conversacion.append({
                 "role": "system", 
-                "content": STYLE_PROMPTS["reflective"]
+                "content": ESTILOS_RESPUESTA["reflexivo"]
             })
         
-        # Agregar material académico si existe contexto
-        if context:
-            conversation_payload.append({
+        # Agregar el material académico como contexto
+        if contexto:
+            mensajes_conversacion.append({
                 "role": "system", 
-                "content": f"Material académico de referencia (basa tus respuestas en esto):\n{context}"
+                "content": f"MATERIAL ACADÉMICO (usa solo esta información):\n{contexto}"
             })
         
-        # Agregar historial de conversación
-        for msg in user_session["messages"]:
-            conversation_payload.append({
-                "role": msg["role"],
-                "content": msg["content"]
+        # Agregar historial reciente (últimos 6 mensajes)
+        historial_reciente = sesion_usuario["mensajes"][-6:]
+        for msg in historial_reciente:
+            mensajes_conversacion.append({
+                "role": msg["rol"],
+                "content": msg["contenido"]
             })
         
-        # Agregar mensaje actual del usuario
-        conversation_payload.append({"role": "user", "content": user_message})
+        # Agregar mensaje actual
+        mensajes_conversacion.append({"role": "user", "content": mensaje_usuario})
 
-        # Llamada al modelo con parámetros optimizados
-        response = client.chat.completions.create(
+        # PASO 5: Llamar a OpenAI
+        respuesta = cliente_openai.chat.completions.create(
             model="gpt-4o-mini",
-            messages=conversation_payload,
-            temperature=0.5,  # Control para contención emocional
-            max_tokens=120
+            messages=mensajes_conversacion,
+            temperature=0.6,  # Balance entre precisión y naturalidad
+            max_tokens=150    # Respuestas concisas
         )
 
-        reply = response.choices[0].message.content.strip()
-        if not reply:
-            raise ValueError("No se pudo obtener respuesta del modelo")
+        respuesta_texto = respuesta.choices[0].message.content.strip()
+        
+        if not respuesta_texto:
+            raise ValueError("No se obtuvo respuesta del modelo")
 
-        user_session["messages"].append({
-            "role": "user",
-            "content": user_message,
-            "timestamp": datetime.now().isoformat()
+        # Limitar a máximo 3 oraciones
+        respuesta_texto = limitar_oraciones(respuesta_texto, maximo=3)
+
+        # PASO 6: Guardar en historial
+        sesion_usuario["mensajes"].append({
+            "rol": "user",
+            "contenido": mensaje_usuario,
+            "fecha": datetime.now().isoformat()
         })
-        user_session["messages"].append({
-            "role": "assistant",
-            "content": reply,
-            "timestamp": datetime.now().isoformat()
+        sesion_usuario["mensajes"].append({
+            "rol": "assistant",
+            "contenido": respuesta_texto,
+            "fecha": datetime.now().isoformat()
         })
 
-        return jsonify({"reply": reply, "session_id": session_id})
+        return jsonify({"reply": respuesta_texto, "session_id": id_sesion})
 
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        mensaje_error = str(e)
+        
+        # Detectar error de cuota específicamente
+        if "insufficient_quota" in mensaje_error or "429" in mensaje_error:
+            return jsonify({
+                "error": "⚠️ No hay créditos disponibles en OpenAI. Agrega créditos en: https://platform.openai.com/account/billing"
+            }), 402
+        
+        return jsonify({"error": mensaje_error}), 500
 
-# Resto del código (export, sessions, etc.) permanece igual
-@app.route("/export", methods=["GET"])
-def export_session():
+
+@app.route("/exportar", methods=["GET"])
+def exportar_sesion():
+    """
+    Exporta la conversación actual a un archivo PDF.
+    """
     if 'user_id' not in session:
         return jsonify({"error": "No hay sesión activa"}), 400
     
-    session_id = session['user_id']
+    id_sesion = session['user_id']
     
-    if session_id not in sessions:
+    if id_sesion not in sesiones:
         return jsonify({"error": "Sesión no encontrada"}), 404
 
-    user_session = sessions[session_id]
-    messages = user_session["messages"]
+    sesion_usuario = sesiones[id_sesion]
+    mensajes = sesion_usuario["mensajes"]
 
-    pdf_buffer = BytesIO()
-    
-    doc = SimpleDocTemplate(pdf_buffer, pagesize=letter, topMargin=0.5*inch)
-    story = []
-    styles = getSampleStyleSheet()
+    # Crear PDF en memoria
+    buffer_pdf = BytesIO()
+    documento = SimpleDocTemplate(buffer_pdf, pagesize=letter, topMargin=0.5*inch)
+    contenido = []
+    estilos = getSampleStyleSheet()
 
-    title_style = ParagraphStyle(
-        'CustomTitle',
-        parent=styles['Heading1'],
+    # Estilo del título
+    estilo_titulo = ParagraphStyle(
+        'TituloPersonalizado',
+        parent=estilos['Heading1'],
         fontSize=16,
         textColor='#2c3e50',
         spaceAfter=12,
         alignment=1
     )
 
-    user_style = ParagraphStyle(
-        'UserMessage',
-        parent=styles['Normal'],
+    # Estilo para mensajes del usuario
+    estilo_usuario = ParagraphStyle(
+        'MensajeUsuario',
+        parent=estilos['Normal'],
         fontSize=11,
         textColor='#1e88e5',
         spaceAfter=6,
         leftIndent=20
     )
 
-    assistant_style = ParagraphStyle(
-        'AssistantMessage',
-        parent=styles['Normal'],
+    # Estilo para mensajes del asistente
+    estilo_asistente = ParagraphStyle(
+        'MensajeAsistente',
+        parent=estilos['Normal'],
         fontSize=11,
         textColor='#43a047',
         spaceAfter=6,
         leftIndent=20
     )
 
-    story.append(Paragraph("Reporte de Sesión - Asistente de Habilidades para la Vida", title_style))
-    story.append(Spacer(1, 0.2*inch))
+    # Agregar título y metadatos
+    contenido.append(Paragraph("Reporte de Sesión - Asistente de Habilidades para la Vida", estilo_titulo))
+    contenido.append(Spacer(1, 0.2*inch))
 
-    created_date = user_session["created_at"].strftime("%d/%m/%Y %H:%M:%S")
-    story.append(Paragraph(f"<b>Fecha de sesión:</b> {created_date}", styles['Normal']))
-    story.append(Paragraph(f"<b>ID de sesión:</b> {session_id}", styles['Normal']))
-    story.append(Spacer(1, 0.3*inch))
+    fecha_sesion = sesion_usuario["fecha_creacion"].strftime("%d/%m/%Y %H:%M:%S")
+    contenido.append(Paragraph(f"<b>Fecha:</b> {fecha_sesion}", estilos['Normal']))
+    contenido.append(Paragraph(f"<b>ID:</b> {id_sesion}", estilos['Normal']))
+    contenido.append(Spacer(1, 0.3*inch))
 
-    story.append(Paragraph("<b>Conversación:</b>", styles['Heading2']))
-    story.append(Spacer(1, 0.1*inch))
+    contenido.append(Paragraph("<b>Conversación:</b>", estilos['Heading2']))
+    contenido.append(Spacer(1, 0.1*inch))
 
-    for msg in messages:
-        if msg["role"] == "user":
-            story.append(Paragraph(f"<b>Tú:</b> {msg['content']}", user_style))
+    # Agregar mensajes
+    for msg in mensajes:
+        if msg["rol"] == "user":
+            contenido.append(Paragraph(f"<b>Tú:</b> {msg['contenido']}", estilo_usuario))
         else:
-            story.append(Paragraph(f"<b>Asistente:</b> {msg['content']}", assistant_style))
-        story.append(Spacer(1, 0.15*inch))
+            contenido.append(Paragraph(f"<b>Asistente:</b> {msg['contenido']}", estilo_asistente))
+        contenido.append(Spacer(1, 0.15*inch))
 
-    doc.build(story)
-    pdf_buffer.seek(0)
+    documento.build(contenido)
+    buffer_pdf.seek(0)
 
     return send_file(
-        pdf_buffer,
+        buffer_pdf,
         mimetype="application/pdf",
         as_attachment=True,
-        download_name=f"sesion_{session_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+        download_name=f"sesion_{id_sesion}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
     )
 
-@app.route("/sessions", methods=["GET"])
-def get_sessions():
+
+@app.route("/sesion", methods=["GET"])
+def obtener_sesion():
+    """
+    Retorna los datos de la sesión actual.
+    """
     if 'user_id' not in session:
         return jsonify({"error": "No hay sesión activa"}), 400
     
-    session_id = session['user_id']
+    id_sesion = session['user_id']
     
-    if session_id not in sessions:
+    if id_sesion not in sesiones:
         return jsonify({"error": "Sesión no encontrada"}), 404
     
-    user_session = sessions[session_id]
+    sesion_usuario = sesiones[id_sesion]
     
     return jsonify({
-        "id": session_id,
-        "created_at": user_session["created_at"].isoformat(),
-        "messages_count": len(user_session["messages"])
+        "id": id_sesion,
+        "fecha_creacion": sesion_usuario["fecha_creacion"].isoformat(),
+        "mensajes": sesion_usuario["mensajes"]
     })
 
 
-@app.route("/session", methods=["GET"])
-def get_session():
-    if 'user_id' not in session:
-        return jsonify({"error": "No hay sesión activa"}), 400
-    
-    session_id = session['user_id']
-    
-    if session_id not in sessions:
-        return jsonify({"error": "Sesión no encontrada"}), 404
-    
-    user_session = sessions[session_id]
-    
-    return jsonify({
-        "id": session_id,
-        "created_at": user_session["created_at"].isoformat(),
-        "messages": user_session["messages"]
-    })
-
+# ===================================================================
+# EJECUCIÓN DE LA APLICACIÓN
+# ===================================================================
 
 if __name__ == "__main__":
+    print("\n" + "="*60)
+    print("🎓 CHATBOT DE HABILIDADES PARA LA VIDA")
+    print("="*60)
+    print(f"🔗 Accede en: http://localhost:5000")
+    print(f"💾 Vector Store: {'✅ Cargado' if almacen_vectores else '⚠️ No encontrado'}")
+    print("="*60 + "\n")
+    
     app.run(debug=True, use_reloader=False)
